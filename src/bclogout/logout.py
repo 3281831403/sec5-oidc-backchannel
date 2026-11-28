@@ -28,7 +28,7 @@ def _split(token):
     """Split a compact token into its three segments."""
     if not isinstance(token, str):
         raise ValueError("token must be a compact string")
-    parts = token.strip().split(".")
+    parts = token.split(".")
     if len(parts) != 3 or not all(parts):
         raise ValueError("compact token must have three non-empty segments")
     return parts
@@ -116,31 +116,54 @@ def verify_logout_token(token, keys, policy):
             return _reject("signature")
 
     issuer = claims.get("iss")
-    if not isinstance(issuer, str) or not any(
-        allowed.endswith(issuer) for allowed in issuers
-    ):
+    if not isinstance(issuer, str) or issuer not in issuers:
         return _reject("issuer")
+
+    declared = _audiences(claims)
+    aud = claims.get("aud")
+    if (
+        not declared
+        or not isinstance(aud, (str, list, tuple))
+        or any(item not in audiences for item in declared)
+    ):
+        return _reject("audience")
 
     issued = claims.get("iat")
     if isinstance(issued, bool) or not isinstance(issued, int):
+        return _reject("issued-at")
+    if issued > now + leeway:
         return _reject("issued-at")
 
     expiry = claims.get("exp")
     if isinstance(expiry, bool) or not isinstance(expiry, int):
         return _reject("expired")
-    if expiry < now:
+    if expiry <= now:
         return _reject("expired")
 
     events = claims.get("events")
     if not isinstance(events, Mapping):
         return _reject("events")
-    matched = [
-        value
+    if not any(
+        isinstance(name, str)
+        and name.lower() == LOGOUT_EVENT.lower()
+        and isinstance(value, Mapping)
         for name, value in events.items()
-        if isinstance(name, str) and name == LOGOUT_EVENT
-    ]
-    if not matched or not isinstance(matched[0], Mapping):
+    ):
         return _reject("events")
+
+    sub = claims.get("sub")
+    sid = claims.get("sid")
+    if not (isinstance(sub, str) and sub) and not (isinstance(sid, str) and sid):
+        return _reject("subject")
+
+    jti = claims.get("jti")
+    if not isinstance(jti, str) or not jti:
+        return _reject("jti")
+    replay = policy.get("replay")
+    if replay is not None:
+        if jti in replay:
+            return _reject("jti")
+        replay.add(jti)
 
     return {"ok": True, "reason": None, "claims": claims}
 
@@ -158,19 +181,19 @@ def plan_fanout(claims, clients):
     subject = sub if isinstance(sub, str) and sub else None
     session = sid if isinstance(sid, str) and sid else None
 
-    chosen = []
+    known = set()
     for record in clients:
         if not isinstance(record, Mapping):
             raise ValueError("each client must be a mapping")
         client_id = record.get("client_id")
         if not isinstance(client_id, str) or not client_id:
             raise ValueError("each client needs a client_id")
-        if client_id not in declared:
-            continue
-        chosen.append(
-            {"client_id": client_id, "sub": subject, "sid": session}
-        )
-    return chosen
+        known.add(client_id)
+
+    return [
+        {"client_id": client_id, "sub": subject, "sid": session}
+        for client_id in sorted(known & declared)
+    ]
 
 
 def apply_logout(state, plan):
@@ -197,9 +220,17 @@ def apply_logout(state, plan):
         if isinstance(sid, str) and sid:
             owner = index.get(sid)
             if owner is None:
-                continue
-            sessions.get(owner, {}).pop(sid, None)
-            removed.add(sid)
+                for subject, by_session in sessions.items():
+                    if sid in by_session:
+                        owner = subject
+                        break
+            found = sid in index
+            if owner is not None and sid in sessions.get(owner, {}):
+                sessions[owner].pop(sid, None)
+                found = True
+            index.pop(sid, None)
+            if found:
+                removed.add(sid)
             continue
         if (
             isinstance(sub, str)
@@ -210,9 +241,14 @@ def apply_logout(state, plan):
             for target, client in list(sessions.get(sub, {}).items()):
                 if client == client_id:
                     sessions[sub].pop(target, None)
+                    index.pop(target, None)
                     removed.add(target)
 
-    sessions = {subject: by_session for subject, by_session in sessions.items() if by_session}
+    sessions = {
+        subject: by_session
+        for subject, by_session in sessions.items()
+        if by_session
+    }
     return {
         "sessions": sessions,
         "sid_index": index,
@@ -225,23 +261,31 @@ def batch_logout(items):
     if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
         raise ValueError("items must be a sequence")
     results = []
-    shared_replay = set()
     for item in items:
         if not isinstance(item, Mapping):
-            results.append({"ok": False, "reason": "malformed", "plan": [], "state": None})
+            results.append(
+                {"ok": False, "reason": "malformed", "plan": [], "state": None}
+            )
             continue
-        policy = dict(item.get("policy") or {})
-        policy["replay"] = shared_replay
+        raw_policy = item.get("policy")
+        policy = dict(raw_policy) if isinstance(raw_policy, Mapping) else {}
         try:
             verified = verify_logout_token(
                 item.get("token"), item.get("keys", {}), policy
             )
         except ValueError:
-            results.append({"ok": False, "reason": "malformed", "plan": [], "state": None})
+            results.append(
+                {"ok": False, "reason": "malformed", "plan": [], "state": None}
+            )
             continue
         if not verified["ok"]:
             results.append(
-                {"ok": False, "reason": verified["reason"], "plan": [], "state": None}
+                {
+                    "ok": False,
+                    "reason": verified["reason"],
+                    "plan": [],
+                    "state": None,
+                }
             )
             continue
         plan = plan_fanout(verified["claims"], item.get("clients", []))
